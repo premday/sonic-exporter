@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -15,24 +16,27 @@ import (
 )
 
 type hwCollector struct {
-	hwPsuInfo               *prometheus.Desc
-	hwPsuVoltageVolts       *prometheus.Desc
-	hwPsuCurrentAmperes     *prometheus.Desc
-	hwPsuPowerWatts         *prometheus.Desc
-	hwPsuOperationalStatus  *prometheus.Desc
-	hwPsuAvailableStatus    *prometheus.Desc
-	hwPsuTemperatureCelsius *prometheus.Desc
-	hwFanRpm                *prometheus.Desc
-	hwFanOperationalStatus  *prometheus.Desc
-	hwFanAvailableStatus    *prometheus.Desc
-	hwChassisInfo           *prometheus.Desc
-	scrapeDuration          *prometheus.Desc
-	scrapeCollectorSuccess  *prometheus.Desc
-	cachedMetrics           []prometheus.Metric
-	lastScrapeTime          time.Time
-	logger                  *slog.Logger
-	metricFilter            MetricFilter
-	mu                      sync.Mutex
+	hwPsuInfo                *prometheus.Desc
+	hwPsuVoltageVolts        *prometheus.Desc
+	hwPsuCurrentAmperes      *prometheus.Desc
+	hwPsuPowerWatts          *prometheus.Desc
+	hwPsuOperationalStatus   *prometheus.Desc
+	hwPsuAvailableStatus     *prometheus.Desc
+	hwPsuTemperatureCelsius  *prometheus.Desc
+	hwFanRpm                 *prometheus.Desc
+	hwFanOperationalStatus   *prometheus.Desc
+	hwFanAvailableStatus     *prometheus.Desc
+	hwChassisInfo            *prometheus.Desc
+	scrapeDuration           *prometheus.Desc
+	scrapeCollectorSuccess   *prometheus.Desc
+	cachedMetrics            []prometheus.Metric
+	lastScrapeTime           time.Time
+	psuTempDiscoveryInterval time.Duration
+	psuTempDiscoveryTime     time.Time
+	psuTempSensorKeys        map[string][]string
+	logger                   *slog.Logger
+	metricFilter             MetricFilter
+	mu                       sync.Mutex
 }
 
 const (
@@ -50,6 +54,8 @@ const (
 	hwScrapeDurationMetricName        = "sonic_hw_scrape_duration_seconds"
 	hwCollectorSuccessMetricName      = "sonic_hw_collector_success"
 )
+
+var psuTempSensorKeyPattern = regexp.MustCompile(`^TEMPERATURE_INFO\|PSU[ _-]?([0-9]+)_TEMP_[0-9]+$`)
 
 func NewHwCollector(logger *slog.Logger, metricFilter MetricFilter) *hwCollector {
 	const (
@@ -84,8 +90,9 @@ func NewHwCollector(logger *slog.Logger, metricFilter MetricFilter) *hwCollector
 			"Time it took for prometheus to scrape sonic hw metrics", nil, nil),
 		scrapeCollectorSuccess: prometheus.NewDesc(prometheus.BuildFQName(namespace, subsystem, "collector_success"),
 			"Whether hw collector succeeded", nil, nil),
-		logger:       logger,
-		metricFilter: metricFilter,
+		logger:                   logger,
+		metricFilter:             metricFilter,
+		psuTempDiscoveryInterval: parseDurationEnv(logger, "PSU_TEMP_SENSOR_DISCOVERY_INTERVAL", 5*time.Minute),
 	}
 }
 
@@ -189,6 +196,14 @@ func (collector *hwCollector) collectPsuInfo(ctx context.Context, redisClient re
 		return err
 	}
 
+	tempEnabled := collector.metricFilter.Enabled(hwPsuTemperatureCelsiusMetricName)
+	var temps map[string]float64
+	var missingTemps map[string]struct{}
+	if tempEnabled {
+		temps = make(map[string]float64)
+		missingTemps = make(map[string]struct{})
+	}
+
 	for _, psuKey := range psuKeys {
 		available_status := 0.0
 		operational_status := 0.0
@@ -230,7 +245,7 @@ func (collector *hwCollector) collectPsuInfo(ctx context.Context, redisClient re
 			))
 		}
 
-		// voltage, amperage and temperature metrics are appended only if values can be parsed
+		// Electrical metrics are appended only if values can be parsed.
 		volts, err := parsePsuFloat(data["voltage"])
 		if err == nil {
 			if collector.metricFilter.Enabled(hwPsuVoltageVoltsMetricName) {
@@ -258,12 +273,75 @@ func (collector *hwCollector) collectPsuInfo(ctx context.Context, redisClient re
 			}
 		}
 
-		temp, err := parseFloat(data["temp"])
-		if err == nil {
-			if collector.metricFilter.Enabled(hwPsuTemperatureCelsiusMetricName) {
-				collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
-					collector.hwPsuTemperatureCelsius, prometheus.GaugeValue, temp, psuId,
-				))
+		if tempEnabled {
+			if temp, ok := parsePsuTemperature(data["temp"]); ok {
+				temps[psuId] = temp
+				delete(missingTemps, psuId)
+			} else if _, hasDirectTemp := temps[psuId]; !hasDirectTemp {
+				missingTemps[psuId] = struct{}{}
+			}
+		}
+	}
+
+	if len(missingTemps) > 0 {
+		if err := collector.collectPsuFallbackTemperatures(ctx, redisClient, missingTemps, temps); err != nil {
+			collector.logger.Warn("Failed to collect fallback PSU temperatures", "error", err)
+		}
+	}
+	for slot, temp := range temps {
+		collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+			collector.hwPsuTemperatureCelsius, prometheus.GaugeValue, temp, slot,
+		))
+	}
+
+	return nil
+}
+
+func parsePsuTemperature(value string) (float64, bool) {
+	temp, ok := parseCounterLike(value)
+	return temp, ok && !math.IsNaN(temp) && !math.IsInf(temp, 0)
+}
+
+func (collector *hwCollector) collectPsuFallbackTemperatures(ctx context.Context, redisClient redis.Client, missingTemps map[string]struct{}, temps map[string]float64) error {
+	if time.Since(collector.psuTempDiscoveryTime) >= collector.psuTempDiscoveryInterval {
+		keys, err := redisClient.ScanKeysFromDb(ctx, "STATE_DB", "TEMPERATURE_INFO|PSU*", 100)
+		if err != nil {
+			return fmt.Errorf("discover PSU temperature sensors: %w", err)
+		}
+
+		sensorKeys := make(map[string][]string)
+		seen := make(map[string]struct{}, len(keys))
+		for _, key := range keys {
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			if parts := psuTempSensorKeyPattern.FindStringSubmatch(key); parts != nil {
+				slot := parts[1]
+				sensorKeys[slot] = append(sensorKeys[slot], key)
+				seen[key] = struct{}{}
+			}
+		}
+		collector.psuTempSensorKeys = sensorKeys
+		collector.psuTempDiscoveryTime = time.Now()
+	}
+
+	var keys []string
+	for slot := range missingTemps {
+		keys = append(keys, collector.psuTempSensorKeys[slot]...)
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+
+	readings, err := redisClient.HgetFieldFromKeys(ctx, "STATE_DB", "temperature", keys)
+	if err != nil {
+		return fmt.Errorf("read PSU temperature sensors: %w", err)
+	}
+	for slot := range missingTemps {
+		for _, key := range collector.psuTempSensorKeys[slot] {
+			temp, ok := parsePsuTemperature(readings[key])
+			if current, found := temps[slot]; ok && (!found || temp > current) {
+				temps[slot] = temp
 			}
 		}
 	}

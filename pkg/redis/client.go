@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 
 	"github.com/ilyakaznacheev/cleanenv"
@@ -99,6 +100,39 @@ func (c Client) HgetAllFromDb(ctx context.Context, dbName, key string) (map[stri
 
 	data, err := client.HGetAll(ctx, key).Result()
 	return data, err
+}
+
+// HgetFieldFromKeys reads one field from multiple hashes in a single pipeline.
+// Missing keys or fields are omitted; other errors discard the results.
+func (c Client) HgetFieldFromKeys(ctx context.Context, dbName, field string, keys []string) (map[string]string, error) {
+	client, err := c.selectClient(dbName)
+	if err != nil {
+		return nil, err
+	}
+
+	pipe := client.Pipeline()
+	commands := make([]*redis.StringCmd, 0, len(keys))
+	for _, key := range keys {
+		commands = append(commands, pipe.HGet(ctx, key, field))
+	}
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+		return nil, err
+	}
+
+	// Exec returns only the first command error, which may be a missing key.
+	values := make(map[string]string, len(keys))
+	for i, command := range commands {
+		value, err := command.Result()
+		switch {
+		case errors.Is(err, redis.Nil):
+			continue
+		case err != nil:
+			return nil, fmt.Errorf("HGET %q: %w", keys[i], err)
+		default:
+			values[keys[i]] = value
+		}
+	}
+	return values, nil
 }
 
 func (c Client) HsetToDb(ctx context.Context, dbName, key string, data map[string]string) error {
