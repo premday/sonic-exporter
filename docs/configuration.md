@@ -154,6 +154,14 @@ Be careful with broad patterns. A wide match can also hide health metrics such a
 
 Hardware PSU metrics read `STATE_DB` keys matching `PSU_INFO|PSU*`. `PSU1`, `PSU 1`, `PSU_1`, and `PSU-1` all export the Prometheus label `slot="1"`. Malformed keys with an empty slot are rejected; no metric is emitted with an empty `slot` label.
 
+| Variable | Description | Default |
+|---|---|---|
+| `PSU_TEMP_SENSOR_DISCOVERY_INTERVAL` | How long to cache PSU temperature sensor keys between discovery scans | `5m` |
+
+`sonic_hw_psu_temperature_celsius` uses a valid numeric `PSU_INFO.temp` first. If it is unavailable, the collector discovers PSU sensors in `TEMPERATURE_INFO` and uses the highest valid **current** `temperature` for that slot, not the historical `maximum_temperature`. If neither source has a valid value, the collector omits the series.
+
+The discovery interval controls how soon new or renamed sensor keys are picked up. Readings from known sensors are still fetched on the normal 15-second hardware cache refresh. If all slots have valid `PSU_INFO.temp` readings, the fallback makes no extra Redis calls.
+
 ## Thermal collector
 
 | Variable | Description | Default |
