@@ -42,7 +42,9 @@ ENV SONIC_EXPORTER_WEB_VRF=mgmt \
 
 WORKDIR /app
 COPY --from=builder /code/sonic-exporter ./sonic-exporter
-RUN apk --no-cache add bash supervisor libcap \
+# Apply stable Alpine security updates that may not yet be in the base image.
+RUN apk --no-cache upgrade \
+	&& apk --no-cache add bash supervisor libcap \
 	&& setcap cap_net_raw=ep /app/sonic-exporter \
 	&& apk del libcap \
 	&& addgroup -S sonic \
