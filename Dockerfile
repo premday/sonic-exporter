@@ -22,7 +22,7 @@ RUN go build -trimpath -ldflags="-s -w -X github.com/prometheus/common/version.V
 # ===========
 # Final stage
 # ===========
-FROM alpine:3.24
+FROM alpine:3.25
 
 ARG VERSION=unknown
 ARG REVISION=unknown
